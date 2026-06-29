@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+<title>DRIP — liquid sandglass</title>
+<style>
+  /* ライトモードへの刷新 */
+  :root {
+    --bg-color: #f4f7f6;
+    --text-color: #2d3436;
+    --hud-label-color: rgba(45, 52, 54, 0.4);
+    --hud-value-color: #2d3436;
+    --canvas-bg: #ffffff;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg-color);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    min-height: 100vh;
+    font-family: 'SF Pro Display', -apple-system, sans-serif;
+    overflow: hidden;
+    touch-action: none;
+    color: var(--text-color);
+  }
+  #hud {
+    width: 100%;
+    max-width: 420px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 16px 20px 8px;
+    position: relative;
+    z-index: 10;
+  }
+  .hud-block { text-align: center; }
+  .hud-label {
+    font-size: 10px;
+    letter-spacing: 0.15em;
+    color: var(--hud-label-color);
+    text-transform: uppercase;
+  }
+  .hud-value {
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--hud-value-color);
+    line-height: 1;
+    margin-top: 2px;
+  }
+  #canvas-wrap {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    flex: 1;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    touch-action: none;
+    background: var(--canvas-bg);
+    border-radius: 24px;
+    box-shadow: 0 10px 40px rgba(0,0,0,0.03);
+  }
+  #hint {
+    position: absolute;
+    bottom: 24px;
+    left: 0; right: 0;
+    text-align: center;
+    font-size: 12px;
+    color: var(--hud-label-color);
+    letter-spacing: 0.08em;
+    pointer-events: none;
+    transition: opacity 0.8s;
+  }
+  #combo-flash {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%,-50%);
+    font-size: 48px;
+    font-weight: 900;
+    pointer-events: none;
+    opacity: 0;
+    letter-spacing: -0.02em;
+    text-shadow: 0 0 40px currentColor;
+  }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="hud-block">
+    <div class="hud-label">SCORE</div>
+    <div class="hud-value" id="score-el">0</div>
+  </div>
+  <div style="font-size:22px;font-weight:900;letter-spacing:-0.03em;">DRIP</div>
+  <div class="hud-block">
+    <div class="hud-label">LEVEL</div>
+    <div class="hud-value" id="level-el">1</div>
+  </div>
+</div>
+<div id="canvas-wrap">
+  <canvas id="c"></canvas>
+  <div id="hint">drag drops together · tap a big one to pop</div>
+  <div id="combo-flash"></div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('canvas-wrap');
+const scoreEl = document.getElementById('score-el');
+const levelEl = document.getElementById('level-el');
+const hintEl = document.getElementById('hint');
+const comboFlash = document.getElementById('combo-flash');
+
+let W, H;
+function resize() {
+  const rect = wrap.getBoundingClientRect();
+  W = canvas.width = rect.width;
+  H = canvas.height = Math.min(window.innerHeight - 100, rect.width * 1.6);
+  canvas.style.height = H + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// パステル調の癒やしカラーパレット
+const PALETTES = [
+  { h: 190, name: 'cyan' },
+  { h: 280, name: 'violet' },
+  { h: 330, name: 'magenta' },
+  { h: 40,  name: 'amber' },
+  { h: 160, name: 'mint' },
+  { h: 210, name: 'blue' },
+];
+
+const POP_THRESHOLD = 60;
+const MIN_RADIUS = 10;
+const MERGE_DIST_FACTOR = 0.75; // 粘り気のために少し引きつけてから融合
+
+let drops = [];
+let score = 0;
+let level = 1;
+let frameCount = 0;
+let spawnInterval = 120;
+let dragging = null;
+let dragOffX = 0, dragOffY = 0;
+let hintShown = true;
+
+function randPalette() {
+  return PALETTES[Math.floor(Math.random() * PALETTES.length)];
+}
+
+// 色相の中間値を計算する関数（カラーサークル対応）
+function mixHue(h1, h2) {
+  let diff = h2 - h1;
+  if (Math.abs(diff) > 180) {
+    diff = (diff > 0) ? diff - 360 : diff + 360;
+  }
+  return (h1 + diff / 2 + 360) % 360;
+}
+
+class Drop {
+  constructor(x, y, r, palette) {
+    this.x = x;
+    this.y = y;
+    this.r = r;
+    this.palette = { ...palette };
+    this.targetH = palette.h; // 混色の目標色相
+    this.vx = (Math.random() - 0.5) * 0.2;
+    this.vy = 0;
+    this.wobble = 0;
+    this.wobbleV = 0;
+    this.popping = false;
+    this.popT = 0;
+    this.alive = true;
+    this.id = Math.random();
+    this.glowPhase = Math.random() * Math.PI * 2;
+  }
+
+  update() {
+    if (this.popping) {
+      this.popT += 0.06;
+      if (this.popT > 1) this.alive = false;
+      return;
+    }
+
+    if (dragging === this) return;
+
+    // 砂時計のような「トロトロした粘性物理」
+    this.vy += 0.08;   // 重力をゆるやかに
+    this.vx *= 0.95;   // 強い空気抵抗（粘り気）
+    this.vy *= 0.95;
+
+    this.x += this.vx;
+    this.y += this.vy;
+
+    // 床（ヌルッと滑る）
+    if (this.y + this.r > H - 12) {
+      this.y = H - 12 - this.r;
+      this.vy *= -0.15; 
+      this.vx *= 0.8;
+      this.wobbleV += Math.abs(this.vy) * 0.2;
+    }
+    // 壁
+    if (this.x - this.r < 0) { this.x = this.r; this.vx = Math.abs(this.vx) * 0.2; }
+    if (this.x + this.r > W) { this.x = W - this.r; this.vx = -Math.abs(this.vx) * 0.2; }
+
+    // プルプル（バネの復元力）物理
+    this.wobbleV -= this.wobble * 0.12; 
+    this.wobbleV *= 0.85; 
+    this.wobble += this.wobbleV;
+    this.glowPhase += 0.02;
+
+    // グラデーション混色（時間をかけてゆっくり馴染む）
+    if (Math.abs(this.palette.h - this.targetH) > 0.1) {
+      this.palette.h = mixHue(this.palette.h, this.targetH);
+    }
+  }
+
+  draw() {
+    if (this.popping) {
+      this.drawPop();
+      return;
+    }
+
+    const h = this.palette.h;
+    const wobbleX = 1 + Math.sin(this.wobble) * 0.1;
+    const wobbleY = 1 - Math.sin(this.wobble) * 0.06;
+    const glow = 0.5 + Math.sin(this.glowPhase) * 0.1;
+
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.scale(wobbleX, wobbleY);
+
+    // 外側のやわらかな光
+    const glowGrad = ctx.createRadialGradient(0, 0, this.r * 0.5, 0, 0, this.r * 1.8);
+    glowGrad.addColorStop(0, `hsla(${h}, 80%, 70%, ${glow * 0.2})`);
+    glowGrad.addColorStop(1, `hsla(${h}, 80%, 70%, 0)`);
+    ctx.beginPath(); ctx.arc(0, 0, this.r * 1.8, 0, Math.PI * 2);
+    ctx.fillStyle = glowGrad; ctx.fill();
+
+    // 液体ボディ
+    const bodyGrad = ctx.createRadialGradient(-this.r * 0.25, -this.r * 0.3, 0, 0, 0, this.r);
+    bodyGrad.addColorStop(0, `hsla(${h}, 85%, 85%, 0.9)`);
+    bodyGrad.addColorStop(0.5, `hsla(${h}, 75%, 65%, 0.75)`);
+    bodyGrad.addColorStop(1, `hsla(${h}, 65%, 50%, 0.6)`);
+    ctx.beginPath(); ctx.arc(0, 0, this.r, 0, Math.PI * 2);
+    ctx.fillStyle = bodyGrad; ctx.fill();
+
+    // 光沢ハイライト
+    const specGrad = ctx.createRadialGradient(-this.r * 0.3, -this.r * 0.35, 0, -this.r * 0.3, -this.r * 0.35, this.r * 0.5);
+    specGrad.addColorStop(0, 'rgba(255,255,255,0.7)');
+    specGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.beginPath(); ctx.arc(0, 0, this.r, 0, Math.PI * 2);
+    ctx.fillStyle = specGrad; ctx.fill();
+
+    // リムライト
+    ctx.beginPath(); ctx.arc(0, 0, this.r, 0, Math.PI * 2);
+    ctx.strokeStyle = `hsla(${h}, 80%, 90%, 0.4)`;
+    ctx.lineWidth = 2; ctx.stroke();
+
+    // ポップ可能状態のインジケータ
+    if (this.r >= POP_THRESHOLD * 0.8) {
+      const pulse = 0.5 + Math.sin(this.glowPhase * 2) * 0.2;
+      ctx.beginPath(); ctx.arc(0, 0, this.r + 5, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${h}, 80%, 60%, ${pulse * 0.4})`;
+      ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  drawPop() {
+    const t = this.popT;
+    const ease = 1 - Math.pow(1 - t, 3);
+    const h = this.palette.h;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.globalAlpha = 1 - ease;
+
+    const ringR = this.r * (1 + ease * 1.2);
+    ctx.beginPath(); ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = `hsla(${h}, 80%, 65%, 1)`;
+    ctx.lineWidth = 4 * (1 - ease); ctx.stroke();
+
+    const numP = 12;
+    for (let i = 0; i < numP; i++) {
+      const angle = (i / numP) * Math.PI * 2;
+      const dist = this.r * 0.8 + ease * this.r * 1.4;
+      ctx.beginPath();
+      ctx.arc(Math.cos(angle) * dist, Math.sin(angle) * dist, 4 * (1 - ease), 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${h}, 80%, 70%, 1)`; ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  pop() { this.popping = true; this.popT = 0; }
+}
+
+function spawnDrop() {
+  const r = 14 + Math.random() * 8;
+  const x = r + Math.random() * (W - r * 2);
+  drops.push(new Drop(x, -r - 10, r, randPalette()));
+}
+
+function tryMerge() {
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (let i = 0; i < drops.length; i++) {
+      for (let j = i + 1; j < drops.length; j++) {
+        const a = drops[i], b = drops[j];
+        if (a.popping || b.popping) continue;
+        const dx = a.x - b.x, dy = a.y - b.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        
+        if (dist < (a.r + b.r) * MERGE_DIST_FACTOR) {
+          const totalArea = Math.PI * a.r * a.r + Math.PI * b.r * b.r;
+          const newR = Math.sqrt(totalArea / Math.PI);
+          const mx = (a.x * a.r + b.x * b.r) / (a.r + b.r);
+          const my = (a.y * a.r + b.y * b.r) / (a.r + b.r);
+          
+          // 滑らかな混色の起点：現在の色を引き継ぎ、目標の色相を設定
+          const mixedColorHue = mixHue(a.palette.h, b.palette.h);
+          const basePalette = a.r >= b.r ? a.palette : b.palette;
+          
+          const merged_drop = new Drop(mx, my, newR, basePalette);
+          merged_drop.targetH = mixedColorHue; // 目標色を設定してゆっくり変化させる
+          
+          merged_drop.vx = (a.vx * a.r + b.vx * b.r) / (a.r + b.r) * 0.5;
+          merged_drop.vy = (a.vy * a.r + b.vy * b.r) / (a.r + b.r) * 0.5;
+          merged_drop.wobble = 0.8; 
+          merged_drop.wobbleV = 0.5;
+
+          drops.splice(j, 1);
+          drops.splice(i, 1);
+          drops.push(merged_drop);
+          merged = true;
+          break outer;
+        }
+      }
+    }
+  }
+}
+
+function showCombo(text, color) {
+  comboFlash.textContent = text;
+  comboFlash.style.color = color;
+  comboFlash.style.opacity = '1';
+  comboFlash.style.transform = 'translate(-50%, -50%) scale(1)';
+  comboFlash.style.transition = 'none';
+  setTimeout(() => {
+    comboFlash.style.transition = 'opacity 0.8s ease, transform 0.8s ease';
+    comboFlash.style.opacity = '0';
+    comboFlash.style.transform = 'translate(-50%, -80%) scale(1.2)';
+  }, 150);
+}
+
+function addScore(pts) {
+  score += pts;
+  scoreEl.textContent = score;
+  if (score > level * 300) {
+    level++;
+    levelEl.textContent = level;
+    spawnInterval = Math.max(50, 120 - level * 8);
+  }
+}
+
+function getPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const src = e.touches ? e.touches[0] : e;
+  return {
+    x: (src.clientX - rect.left) * scaleX,
+    y: (src.clientY - rect.top) * scaleY,
+  };
+}
+
+function hitTest(pos) {
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d = drops[i];
+    if (d.popping) continue;
+    const dx = d.x - pos.x, dy = d.y - pos.y;
+    if (dx * dx + dy * dy < (d.r * 1.5) * (d.r * 1.5)) return d; // 操作しやすく判定を少し広めに
+  }
+  return null;
+}
+
+// スマホで軽快に動くポインターイベント
+canvas.addEventListener('pointerdown', onDown, { passive: false });
+window.addEventListener('pointermove', onMove, { passive: false });
+window.addEventListener('pointerup', onUp);
+
+let didDrag = false;
+function onDown(e) {
+  e.preventDefault();
+  const pos = getPos(e);
+  const hit = hitTest(pos);
+  if (!hit) return;
+  didDrag = false;
+  dragging = hit;
+  dragOffX = pos.x - hit.x;
+  dragOffY = pos.y - hit.y;
+  if (hintShown) { hintEl.style.opacity = '0'; hintShown = false; }
+}
+
+function onMove(e) {
+  if (!dragging) return;
+  e.preventDefault();
+  didDrag = true;
+  const pos = getPos(e);
+  
+  // 指に吸い付く滑らかな追従
+  const targetX = pos.x - dragOffX;
+  const targetY = pos.y - dragOffY;
+  dragging.vx = (targetX - dragging.x) * 0.4;
+  dragging.vy = (targetY - dragging.y) * 0.4;
+  dragging.x = targetX;
+  dragging.y = targetY;
+}
+
+function onUp(e) {
+  if (dragging && !didDrag) {
+    if (dragging.r >= POP_THRESHOLD * 0.8) {
+      const pts = Math.floor(dragging.r * dragging.r / 80) * 10;
+      addScore(pts);
+      dragging.pop();
+      showCombo(`+${pts}`, `hsl(${dragging.palette.h}, 75%, 55%)`);
+    }
+  }
+  dragging = null;
+}
+
+function drawBg() {
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.25)'; // 微弱なトレイルエフェクトで砂時計の流体感を出す
+  ctx.fillRect(0, 0, W, H);
+
+  // 下部の緩やかなリキッド受け皿ライン
+  const floorGrad = ctx.createLinearGradient(0, H - 12, 0, H);
+  floorGrad.addColorStop(0, 'rgba(0,0,0,0.02)');
+  floorGrad.addColorStop(1, 'rgba(0,0,0,0.05)');
+  ctx.fillStyle = floorGrad;
+  ctx.fillRect(0, H - 12, W, 12);
+}
+
+function loop() {
+  frameCount++;
+  if (frameCount % spawnInterval === 0 && drops.length < 20) {
+    spawnDrop();
+  }
+
+  drawBg();
+
+  for (const d of drops) d.update();
+  tryMerge();
+  drops = drops.filter(d => d.alive);
+
+  const sorted = [...drops].sort((a, b) => b.r - a.r);
+  for (const d of sorted) d.draw();
+
+  requestAnimationFrame(loop);
+}
+
+// 初期配置
+for (let i = 0; i < 4; i++) {
+  setTimeout(() => spawnDrop(), i * 400);
+}
+
+loop();
+</script>
+</body>
+</html>
