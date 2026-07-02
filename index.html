@@ -145,7 +145,7 @@ function loadGalleryEntry(dataUrl, isDefault){
   entry.img.src=dataUrl;
   return idx;
 }
-function setActiveBg(idx){ const e=bgGallery[idx]; if(!e||!e.ready) return; bgIdx=idx; bgImage=e.img; bgReady=true; }
+function setActiveBg(idx){ const e=bgGallery[idx]; if(!e||!e.ready) return; bgIdx=idx; bgImage=e.img; bgReady=true; sceneDirty=true; }
 // 準備済みの中から直前と別のをランダムに選ぶ。1枚しか無いときは何もしない。
 function cycleBg(){
   const ready=bgGallery.map((e,i)=>e.ready?i:-1).filter(i=>i>=0);
@@ -193,6 +193,7 @@ if(bgResetBtn){ bgResetBtn.addEventListener('click',()=>{
 const SFX=(function(){
   let ctx=null, master=null, muted=false;
   try{ muted = localStorage.getItem('drip_muted_v1')==='1'; }catch(e){}
+  let _silentDone=false;
   function ensure(){
     if(!ctx){
       const AC=window.AudioContext||window.webkitAudioContext;
@@ -200,7 +201,12 @@ const SFX=(function(){
       ctx=new AC();
       master=ctx.createGain(); master.gain.value=muted?0:0.9; master.connect(ctx.destination);
     }
-    if(ctx.state==='suspended') ctx.resume();
+    // [修正] iOSはstateが'interrupted'にもなる。suspendedと合わせてresumeする。
+    if(ctx.state!=='running'){ ctx.resume().catch(()=>{}); }
+    // [修正] iOSの実績あるunlock技: 無音バッファを1回鳴らすとその後の再生が解錠される。
+    if(!_silentDone){
+      try{ const b=ctx.createBuffer(1,1,22050); const s=ctx.createBufferSource(); s.buffer=b; s.connect(ctx.destination); s.start(0); _silentDone=true; }catch(e){}
+    }
     return true;
   }
   // 単発トーン。glideToで周波数を滑らせ、decayで指数減衰させる。
@@ -307,6 +313,12 @@ function beginAudioOnce(){
   if(audioStarted) return; audioStarted=true;
   if(savedBgmData){ SFX.playCustomBgm(savedBgmData); } else { SFX.startAmbient(); }
 }
+// [修正] iOS Safariはtouchstartではオーディオ解錠が効かんことがある。
+// touchend / click / pointerup で確実にunlock+BGM開始する(document全体で拾う)。
+function _unlockAll(){ SFX.unlock(); beginAudioOnce(); }
+['touchend','pointerup','click'].forEach(ev=>document.addEventListener(ev,_unlockAll,{passive:true}));
+// タブ復帰・アプリ切り替えから戻ったときにresume(iOSはinterruptedでよく止まる)
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && audioStarted) SFX.unlock(); });
 
 let W,H,DPR=1,FLOOR=0;
 
@@ -328,15 +340,16 @@ let gctx=grayCanvas.getContext('2d',{willReadFrequently:true});
 
 function resize(){
   const rect=wrap.getBoundingClientRect();
-  // [改善] 下限300を噛ませる。ランドスケープやキーボード表示で innerHeight-200 が
-  // 極端に小さく(最悪マイナス)なってcanvasが潰れる/消えるのを防ぐ。
-  W=rect.width; H=Math.max(300, Math.min(window.innerHeight-200, rect.width*1.5));
+  // [修正] W/Hは必ず整数にする。rect.widthは小数になり得て(例:393.5px)、そのまま使うと
+  // bilinの行ストライド(y*W)が奇数行で小数になり、配列外参照→NaN→黒い縞のチラつきを生む。
+  W=Math.floor(rect.width); H=Math.floor(Math.max(300, Math.min(window.innerHeight-200, rect.width*1.5)));
   DPR=Math.min(window.devicePixelRatio||1,2);
   for(const cv of [canvas,inputCanvas]){ cv.width=W*DPR; cv.height=H*DPR; cv.style.width=W+'px'; cv.style.height=H+'px'; cv.getContext('2d').setTransform(DPR,0,0,DPR,0,0); }
   // scene canvas at logical resolution (1px = 1 unit) keeps refraction sampling cheap
   sceneCanvas.width=W; sceneCanvas.height=H;
   reflCanvas.width=W; reflCanvas.height=H;
   grayCanvas.width=W; grayCanvas.height=H;
+  _sceneDataCache=null; sceneDirty=true; grayDirty=true; // サイズが変わったキャッシュは捨てて再構築
   FLOOR=H-6;
 }
 
@@ -347,7 +360,9 @@ let prompt=[], cursor=0, gameOver=false, won=false;
 let frame=0, waveTimer=0, neededAbsentFrames=0;
 // [改善] 実測フレーム時間に応じて屈折バッファ解像度を自動で上下させる適応画質。
 // 重い端末(iOS Safari等)では自動で軽くなり、余裕があれば綺麗になる。0.6〜1.0でクランプ。
-let QUALITY=1.0, _lastT=0, _avgDt=16.7;
+let QUALITY=1.0, _lastT=0, _avgDt=16.7, _qGen=0; // _qGen: QUALITYが変わった世代。バブル側のLOW固定に使う
+let _sceneDataCache=null;   // シーンのピクセルキャッシュ(屈折サンプル用)
+let sceneDirty=true, grayDirty=true; // [修正] 隔フレーム更新をやめ、「変わった時だけ再構築」方式に
 
 const TARGET_COUNT=9;        // aim to keep ~7-10 bubbles
 const WAVE_INTERVAL=95;      // frames between supply waves (~1.6s) — snappier
@@ -514,26 +529,35 @@ function update(){
   for(const b of bubbles){
     if(b.popping){ b.popT+=0.14; if(b.popT>1)b.alive=false; continue; } // [改善] 0.08→0.14でポップ演出をキビキビさせる
     b.phase+=0.03;
-    b.x += b.vx + Math.sin(b.phase)*b.wobble*0.3;
+    // [修正] 接地が続いたらwobbleを0へ減衰。山に乗った後も揺れ続けると、
+    // 隣接バブル同士が縁の写り込みで互いを映し合って永遠にチラつくため。
+    const wob=b.wobble*Math.max(0, 1-(b.calmW||0)/40);
+    b.x += b.vx + Math.sin(b.phase)*wob*0.3;
     b.y += b.vy;
     b.vy += 0.016; // [改善] 0.006→0.016、出現直後からグッと加速して抜け感を出す
     if(b.vy>FALL_MAX*speedScale()) b.vy=FALL_MAX*speedScale();
-    b.vx*=0.99;
+    b.vx*=((b.calmW||0)>20?0.9:0.99); // 静止に向かうときは横速度も強めに殺す
+    let touched=false;
     // walls
     if(b.x-b.r<0){b.x=b.r;b.vx=Math.abs(b.vx);} if(b.x+b.r>W){b.x=W-b.r;b.vx=-Math.abs(b.vx);}
     // rest on floor
-    if(b.y+b.r>FLOOR){ b.y=FLOOR-b.r; b.vy*=-0.2; }
+    if(b.y+b.r>FLOOR){ b.y=FLOOR-b.r; b.vy*=-0.2; touched=true; }
     // soft repel from other bubbles
     for(const o of bubbles){ if(o===b||o.popping)continue; const dx=b.x-o.x,dy=b.y-o.y,d=Math.hypot(dx,dy),min=b.r+o.r;
-      if(d<min&&d>0){ const f=(min-d)/min*0.2; b.vx+=dx/d*f; b.vy+=dy/d*f; } }
+      if(d<min&&d>0){ const f=(min-d)/min*0.2; b.vx+=dx/d*f; b.vy+=dy/d*f; touched=true; } }
     // rest on top of rocks
     for(const s of rocks){ const dx=b.x-s.x,dy=b.y-s.y,d=Math.hypot(dx,dy),min=b.r+s.r;
-      if(d<min&&d>0){ const f=(min-d)/min*0.4; b.x+=dx/d*f; b.y+=dy/d*f; if(dy<0){b.vy=Math.min(b.vy,0);} } }
+      if(d<min&&d>0){ const f=(min-d)/min*0.4; b.x+=dx/d*f; b.y+=dy/d*f; if(dy<0){b.vy=Math.min(b.vy,0);} touched=true; } }
+    b.calmW = touched ? (b.calmW||0)+1 : 0; // 接地が途切れたら(=また落下し始めたら)wobble復活
   }
   bubbles=bubbles.filter(b=>b.alive);
 
   // rocks fall & stack
   for(const s of rocks){
+    // [修正] 眠った岩は物理を完全スキップ。settledでも重力・引力・押し出しが毎フレーム
+    // 効き続けて山全体が永遠に微振動し、それがレンズ屈折で拡大されてチラつきの元になっていた。
+    if(s.sleep) continue;
+    sceneDirty=true; // 起きてる岩が居る間はシーンが動く=再構築が必要
     s.vy+=0.45; s.vy*=0.99;
     s.vx += (W/2 - s.x)*0.0011;   // 中央へ寄せる弱い引力 → 横一列に広がらず山になる
     s.x+=s.vx; s.vx*=0.90; s.y+=s.vy;
@@ -549,6 +573,11 @@ function update(){
       } }
     // ゆっくり動いて何かに乗ってたら"積まれた"扱い
     if(resting && Math.abs(s.vy)<1.2) s.settled=true;
+    // [修正] 十分遅い状態が続いたら完全に眠らせる(位置固定)。眠った岩は動かない=シーンが静止する。
+    if(s.settled && Math.abs(s.vx)<0.12 && Math.abs(s.vy)<0.35){
+      s.calm=(s.calm||0)+1;
+      if(s.calm>12){ s.sleep=true; s.vx=0; s.vy=0; }
+    } else s.calm=0;
   }
 
   // game over: only SETTLED rock pile height counts (falling rocks don't trigger it)
@@ -625,46 +654,77 @@ function bilin(d,x,y,ch){
   const p0=d[(y0*W+x0)*4+ch], p1=d[(y0*W+x1)*4+ch], p2=d[(y1*W+x0)*4+ch], p3=d[(y1*W+x1)*4+ch];
   return (p0*(1-fx)+p1*fx)*(1-fy)+(p2*(1-fx)+p3*fx)*fy;
 }
+// [改善] レンズLUT。屈折・色収差・縁の写り込み係数は「LOW内のピクセル位置」だけで決まり、
+// バブルの座標・半径に依存しない → LOWサイズごとに1回だけ事前計算してMapにキャッシュ。
+// これで毎フレームの sqrt / pow / smoothstep が全部消え、内側ループは積和+bilinだけになる。
+const _lensLUTs=new Map();
+function getLensLUT(LOW){
+  let l=_lensLUTs.get(LOW); if(l) return l;
+  // [修正] 「背後の花が素直に透けて見える」チューニング。
+  // 以前はstrength=0.48/caStr=0.34の強レンズで、本物の背景をサンプルしてるのに
+  // 歪みすぎて何が透けてるのか分からなかった。中央はほぼ1:1のスルー、縁だけ軽く曲げる。
+  const strength=0.14, edgePow=2.2, caStr=0.10; // 屈折の強さ / 中央の素通し度(高いほど中央まっすぐ) / 色収差
+  const EDGE0=0.86, reflMix=0.30, reflThrow=1.0; // 縁の写り込みは細い帯に弱く
+  const N=LOW*LOW;
+  const sR=new Float32Array(N), sG=new Float32Array(N), sB=new Float32Array(N);
+  const eS=new Float32Array(N), mixA=new Float32Array(N), inside=new Uint8Array(N);
+  const nrm=new Float32Array(LOW);
+  for(let k=0;k<LOW;k++) nrm[k]=(k/(LOW-1))*2-1;
+  for(let py=0;py<LOW;py++){
+    for(let px=0;px<LOW;px++){
+      const i=py*LOW+px, nx=nrm[px], ny=nrm[py], d2=nx*nx+ny*ny;
+      if(d2>1){ inside[i]=0; continue; }
+      inside[i]=1;
+      const dist=Math.sqrt(d2);
+      const disp=strength*Math.pow(dist,edgePow);
+      const cab=caStr*d2; // 縁ほどRGB分離が強い
+      sR[i]=1+disp+cab; sG[i]=1+disp; sB[i]=1+disp-cab*0.7;
+      if(dist>EDGE0){
+        let t=(dist-EDGE0)/(1-EDGE0); t=t*t*(3-2*t); // smoothstep
+        eS[i]=1+0.4+t*reflThrow; mixA[i]=t*reflMix;
+      } else { eS[i]=0; mixA[i]=0; }
+    }
+  }
+  l={sR,sG,sB,eS,mixA,inside,nrm,img:gbx.createImageData(LOW,LOW)};
+  _lensLUTs.set(LOW,l);
+  return l;
+}
 function drawGlass(b, sceneData, reflData, alpha){
   const r=b.r*(b.popping?(1+Math.max(0,b.popT)*0.4):1);
   const cx=b.x, cy=b.y;
-  const LOW=Math.max(28, Math.min(60, Math.floor(r*1.25*QUALITY)));
+  // [修正] LOWは4刻みに量子化+バブルごとに固定。フレーム間でLOWが揺れると
+  // サンプリング格子がズレて中身がチラつくため、QUALITYが変わらない限り再計算しない。
+  let LOW;
+  if(!b.popping && b._low && b._qg===_qGen){ LOW=b._low; }
+  else{
+    // [修正] 解像度の天井を60→96に引き上げ(r*1.8≒表示径に近づける)。
+    // 素通しガラスにしたのに中身がモヤモヤのままだと「何が透けてるか」が伝わらないため。
+    LOW=Math.max(28, Math.min(96, Math.round(r*1.8*QUALITY/4)*4));
+    if(!b.popping){ b._low=LOW; b._qg=_qGen; }
+  }
+  const lut=getLensLUT(LOW);
+  // [修正] iOS Safari対策の核心: putImageDataで書いた直後に同じcanvasをdrawImageすると、
+  // iOSはGPUテクスチャを更新せず「前のバブルの絵」を貼ることがある(有名な同期バグ)。
+  // 毎回width代入でバッファを強制再確保すると必ず新しい内容が使われる。
+  // 元コードはこれを(結果的に)やっていて正常だった。固定サイズ化した俺の最適化が原因。
   glassBuf.width=LOW; glassBuf.height=LOW;
-  const img=gbx.createImageData(LOW,LOW), data=img.data;
-
-  // ---- 強い屈折(レンズ)＋放射クロマ(色収差) ----
-  const strength=0.48;   // 屈折の強さ。上げるほど背景が大きく歪む=レンズ感
-  const edgePow=1.6;     // 中央寄りも曲げる(下げるほどレンズが全体に効く)
-  const caStr=0.34;      // 色収差。縁でRGBがどれだけ分離するか(この画像の肝)
-  // ---- 縁の写り込み(周辺ワールドの圧縮像が縁に回り込む) ----
-  const EDGE0=0.70;
-  const reflMix=0.78;
-  const reflThrow=2.4;
+  const img=lut.img, data=img.data, nrm=lut.nrm;
+  const sR=lut.sR, sG=lut.sG, sB=lut.sB, eS=lut.eS, mixA=lut.mixA, inside=lut.inside;
   for(let py=0;py<LOW;py++){
+    const ny=nrm[py], row=py*LOW, nyr=ny*r;
     for(let px=0;px<LOW;px++){
-      const nx=(px/(LOW-1))*2-1, ny=(py/(LOW-1))*2-1;
-      const d2=nx*nx+ny*ny;
-      const idx=(py*LOW+px)*4;
-      if(d2>1){ data[idx+3]=0; continue; }
-      const dist=Math.sqrt(d2);
-      const disp=strength*Math.pow(dist,edgePow);
-      // RGBを別々の半径でサンプル → 放射方向に色がズレて縁に虹が分離する
-      const cab=caStr*dist*dist;            // 縁ほど分離が強い
-      const dR=disp+cab, dG=disp, dB=disp-cab*0.7;
-      // バイリニア補間サンプル → 色収差のグラデが連続して滑らかに
-      let R=bilin(sceneData, cx+nx*r*(1+dR), cy+ny*r*(1+dR), 0);
-      let G=bilin(sceneData, cx+nx*r*(1+dG), cy+ny*r*(1+dG), 1);
-      let B=bilin(sceneData, cx+nx*r*(1+dB), cy+ny*r*(1+dB), 2);
-      // 縁の帯: 周辺ワールド(背景+岩+全おはじき)を強屈折でサンプルして混ぜる
-      if(reflData && dist>EDGE0){
-        let t=(dist-EDGE0)/(1-EDGE0);
-        t=t*t*(3-2*t);                       // smoothstepで写り込みの境界をなめらかに
-        const bigDisp=0.4 + t*reflThrow;
-        const efx=cx+nx*r*(1+bigDisp), efy=cy+ny*r*(1+bigDisp);
-        const mix=t*reflMix;
-        R=R*(1-mix)+bilin(reflData,efx,efy,0)*mix;
-        G=G*(1-mix)+bilin(reflData,efx,efy,1)*mix;
-        B=B*(1-mix)+bilin(reflData,efx,efy,2)*mix;
+      const i=row+px, idx=i*4;
+      if(!inside[i]){ data[idx+3]=0; continue; }
+      const nxr=nrm[px]*r;
+      let R=bilin(sceneData, cx+nxr*sR[i], cy+nyr*sR[i], 0);
+      let G=bilin(sceneData, cx+nxr*sG[i], cy+nyr*sG[i], 1);
+      let B=bilin(sceneData, cx+nxr*sB[i], cy+nyr*sB[i], 2);
+      const mix=mixA[i];
+      if(reflData && mix>0){
+        const es=eS[i], efx=cx+nxr*es, efy=cy+nyr*es, keep=1-mix;
+        R=R*keep+bilin(reflData,efx,efy,0)*mix;
+        G=G*keep+bilin(reflData,efx,efy,1)*mix;
+        B=B*keep+bilin(reflData,efx,efy,2)*mix;
       }
       data[idx]=R; data[idx+1]=G; data[idx+2]=B; data[idx+3]=255;
     }
@@ -678,19 +738,9 @@ function drawGlass(b, sceneData, reflData, alpha){
   ctx.globalAlpha=alpha;
   ctx.drawImage(glassBuf, cx-r, cy-r, r*2, r*2);
 
-  // ---- 虹膜はごく薄く(色収差はピクセルで出てる。白い曇りを足さない) ----
-  ctx.globalCompositeOperation='screen';
-  const rainbow=[[255,90,170],[140,255,130],[80,200,255],[180,110,255]];
-  for(let i=0;i<rainbow.length;i++){
-    const a=(i/rainbow.length)*Math.PI*2 + b.tint;
-    const ox=Math.cos(a)*r*0.5, oy=Math.sin(a)*r*0.5, col=rainbow[i];
-    const rg=ctx.createRadialGradient(cx+ox,cy+oy,r*0.6,cx+ox,cy+oy,r*1.02);
-    rg.addColorStop(0,`rgba(${col[0]},${col[1]},${col[2]},0)`);
-    rg.addColorStop(0.85,`rgba(${col[0]},${col[1]},${col[2]},0.05)`);
-    rg.addColorStop(1,`rgba(${col[0]},${col[1]},${col[2]},0.15)`);
-    ctx.fillStyle=rg; ctx.fillRect(cx-r,cy-r,r*2,r*2);
-  }
-  ctx.globalCompositeOperation='source-over';
+  // [修正] ランダム虹膜(b.tint基準の4色イリデッセンス)は撤去。
+  // 背景と無関係な色が乗って「何が透けてるのか」を濁す主犯だった。
+  // 色付きの表情は屈折の色収差(caStr)だけに任せる。
 
   // ---- フレネル: 縁だけ控えめに締める ----
   const fres=ctx.createRadialGradient(cx,cy,r*0.72,cx,cy,r);
@@ -732,47 +782,41 @@ function drawGlass(b, sceneData, reflData, alpha){
 }
 
 function draw(){
-  // 1) build the SCENE (everything behind the glass) on the offscreen canvas
-  const ly=STACK_LIMIT_Y();
-  sctx.clearRect(0,0,W,H);
-  if(bgReady){
-    // 背景画像を屈折レイヤーに cover で敷く(ガラスが屈折・色収差させる)
-    const iw=bgImage.width, ih=bgImage.height, sc=Math.max(W/iw,H/ih);
-    const dw=iw*sc, dh=ih*sc;
-    sctx.drawImage(bgImage,(W-dw)/2,(H-dh)/2,dw,dh);
-  } else {
-    // 画像が無いときは従来のベージュ+ドット
-    const bgg=sctx.createLinearGradient(0,0,0,H); bgg.addColorStop(0,'#faf6ee'); bgg.addColorStop(1,'#efe7d8');
-    sctx.fillStyle=bgg; sctx.fillRect(0,0,W,H);
-    sctx.fillStyle='rgba(90,70,50,0.07)';
-    for(let x=18;x<W;x+=26) for(let y=18;y<H;y+=26){ sctx.beginPath(); sctx.arc(x,y,1.3,0,7); sctx.fill(); }
-  }
-  // danger line + floor live in the scene so they refract too
-  sctx.strokeStyle='rgba(255,90,120,0.3)'; sctx.lineWidth=1.5; sctx.setLineDash([6,6]);
-  sctx.beginPath(); sctx.moveTo(0,ly); sctx.lineTo(W,ly); sctx.stroke(); sctx.setLineDash([]);
-  sctx.fillStyle='rgba(90,70,50,0.10)'; sctx.fillRect(0,FLOOR,W,H-FLOOR);
-  // rocks are part of the scene (bubbles refract them)
-  for(const s of rocks) drawRockTo(sctx, s);
-
-  // 1b) build the REFLECTION WORLD = scene + every bubble's simplified image.
-  //     Only the edge ring samples this, so neighbouring marbles wrap into each rim.
-  rctx.clearRect(0,0,W,H);
-  rctx.drawImage(sceneCanvas,0,0);
-  for(const rb of bubbles){
-    if(rb.popping) continue;
-    rctx.beginPath(); rctx.arc(rb.x,rb.y,rb.r*0.94,0,7);
-    rctx.fillStyle='rgba(236,241,249,0.4)'; rctx.fill();
-    rctx.font=`600 ${Math.min(rb.r*0.56,21)}px Georgia,'Times New Roman',serif`;
-    rctx.textAlign='center'; rctx.textBaseline='middle';
-    rctx.fillStyle='rgba(18,20,28,0.9)'; rctx.fillText(rb.word, rb.x, rb.y);
+  // 1) [修正] シーン再構築は「変わった時だけ」。岩は眠り、背景は静止しているので、
+  //    通常プレイ中のシーンは完全な静止画。毎フレームの再描画+getImageDataが
+  //    キャッシュ位相ズレを生んでチラつきの温床になっていた。
+  //    dirtyな時だけ再構築し、ピクセルキャッシュもモノクロ版もその時だけ作り直す。
+  if(sceneDirty){
+    const ly=STACK_LIMIT_Y();
+    sctx.clearRect(0,0,W,H);
+    if(bgReady){
+      // 背景画像を屈折レイヤーに cover で敷く(ガラスが屈折・色収差させる)
+      const iw=bgImage.width, ih=bgImage.height, sc=Math.max(W/iw,H/ih);
+      const dw=iw*sc, dh=ih*sc;
+      sctx.drawImage(bgImage,(W-dw)/2,(H-dh)/2,dw,dh);
+    } else {
+      // 画像が無いときは従来のベージュ+ドット
+      const bgg=sctx.createLinearGradient(0,0,0,H); bgg.addColorStop(0,'#faf6ee'); bgg.addColorStop(1,'#efe7d8');
+      sctx.fillStyle=bgg; sctx.fillRect(0,0,W,H);
+      sctx.fillStyle='rgba(90,70,50,0.07)';
+      for(let x=18;x<W;x+=26) for(let y=18;y<H;y+=26){ sctx.beginPath(); sctx.arc(x,y,1.3,0,7); sctx.fill(); }
+    }
+    // danger line + floor live in the scene so they refract too
+    sctx.strokeStyle='rgba(255,90,120,0.3)'; sctx.lineWidth=1.5; sctx.setLineDash([6,6]);
+    sctx.beginPath(); sctx.moveTo(0,ly); sctx.lineTo(W,ly); sctx.stroke(); sctx.setLineDash([]);
+    sctx.fillStyle='rgba(90,70,50,0.10)'; sctx.fillRect(0,FLOOR,W,H-FLOOR);
+    // rocks are part of the scene (bubbles refract them)
+    for(const s of rocks) drawRockTo(sctx, s);
+    // 屈折サンプル用ピクセルキャッシュもここで一度だけ読む
+    try{ _sceneDataCache=sctx.getImageData(0,0,W,H).data; }catch(e){ _sceneDataCache=null; }
+    grayDirty=true;
+    sceneDirty=false;
   }
 
-  // 2) [改善] 背景をblit。モノクロ化は表示canvas(DPR倍解像度)ではなく等倍のgrayCanvasに対して
-  //    行い、さらに1フレームおきの更新に間引く → ピクセル走査コストを大幅カット。
-  //    (元は canvas.width×DPR × canvas.height×DPR の全ピクセルを毎フレーム走査してて重かった)
+  // 2) 表示: モノクロ版もシーンが変わった時だけ作り直す
   if(colorReveal>0) colorReveal -= 0.014; // 約1.2秒かけてモノクロへ戻る
   if(bgReady && colorReveal<=0){
-    if(frame%2===0){
+    if(grayDirty){
       gctx.clearRect(0,0,W,H);
       gctx.drawImage(sceneCanvas,0,0);
       try{
@@ -783,6 +827,7 @@ function draw(){
           d[i]=d[i+1]=d[i+2]=v;
         }
         gctx.putImageData(id,0,0);
+        grayDirty=false;
       }catch(e){ console.error('モノクロ化失敗:',e.name,e.message); }
     }
     ctx.clearRect(0,0,W,H);
@@ -803,19 +848,14 @@ function draw(){
     ctx.restore();
   }
 
-  // 3) refract each bubble: body samples scene, edge ring samples reflection world
-  if(bubbles.length){
-    let sceneData=null, reflData=null;
-    try{
-      sceneData=sctx.getImageData(0,0,W,H).data;
-      reflData=rctx.getImageData(0,0,W,H).data;  // 万一汚染しても下のcatchで本体だけ描く
-    }catch(e){ /* tainted canvas等。写り込みは諦める */ }
-    if(sceneData){
-      for(const b of bubbles){
-        const alpha=b.popping?(1-Math.max(0,b.popT)):1;
-        if(alpha<=0)continue;
-        drawGlass(b, sceneData, reflData, alpha);
-      }
+  // 3) [修正] 反射ワールド(rctx)は丸ごと廃止。毎フレームの再構築+W×H読み取りが
+  //    重い上に、動くバブル同士が縁で映り合ってチラつきの残り火になっていた。
+  //    縁の帯も静止したシーンをサンプルする(=縁は背景を強めに曲げた像になる)。
+  if(bubbles.length && _sceneDataCache){
+    for(const b of bubbles){
+      const alpha=b.popping?(1-Math.max(0,b.popT)):1;
+      if(alpha<=0)continue;
+      drawGlass(b, _sceneDataCache, _sceneDataCache, alpha);
     }
   }
 }
@@ -833,15 +873,20 @@ function resetGame(){
     scoreEl.textContent='0'; missEl.textContent='0';
   }
   scoreEl.textContent=score; dangerFill.style.width='0%'; overlayEl.classList.remove('show');
+  sceneDirty=true; // 岩が消えたのでシーン再構築
   updateStageUI(); newSentence();
 }
 
 function loop(t){
-  // [改善] 適応画質: 直近フレーム時間の移動平均を取り、重ければQUALITYを下げ、軽ければ戻す。
-  if(t){ if(_lastT){ const dt=t-_lastT; _avgDt=_avgDt*0.9+dt*0.1;
-      if(_avgDt>22 && QUALITY>0.6) QUALITY=Math.max(0.6, QUALITY-0.02);      // ~45fps未満で軽量化
-      else if(_avgDt<15 && QUALITY<1.0) QUALITY=Math.min(1.0, QUALITY+0.01); // 余裕あれば回復
-    } _lastT=t; }
+  // [修正] 適応画質は0.1刻み・45フレームに1回だけ判定に変更。
+  // 以前の毎フレーム±0.01方式だとLOW(球内解像度)が44↔45のように頻繁に切り替わり、
+  // サンプリング格子が毎回ズレて中身がチラつく原因になっていた。
+  if(t){ if(_lastT){ const dt=t-_lastT; _avgDt=_avgDt*0.9+dt*0.1; } _lastT=t;
+    if(frame%45===0){
+      if(_avgDt>24 && QUALITY>0.6){ QUALITY=Math.round((QUALITY-0.1)*10)/10; _qGen++; }        // 明確に重いときだけ下げる
+      else if(_avgDt<14 && QUALITY<1.0){ QUALITY=Math.round((QUALITY+0.1)*10)/10; _qGen++; }   // 明確に軽いときだけ戻す
+    }
+  }
   try{ if(!gameOver)update(); draw(); }catch(e){ console.error('loop error:',e); }
   requestAnimationFrame(loop);
 }
